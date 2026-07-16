@@ -1,57 +1,126 @@
-import json
+import sqlite3
 import os
 
-# Definimos la ruta relativa al directorio raíz donde se ejecuta app.py
-RUTA_JSON = 'perfil_usuario.json'
+DB_PATH = 'cazador_ofertas.db'
 
-# Esquema estructural de contingencia
-# Garantiza que las propiedades de lista existan siempre para evitar fallos de data binding
-ESQUEMA_POR_DEFECTO = {
-    "telegram_id": "",
-    "configuracion": {
-        "modo_wishlist_activo": False,
-        "umbral_descuento_minimo": 40
-    },
-    "preferencias_curaduria": {
-        "titulos_referencia": [],
-        "temas_clave": []
+def init_db():
+    """Inicializa el esquema relacional si la base de datos no existe."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS usuarios (
+                telegram_id INTEGER PRIMARY KEY,
+                modo_wishlist_activo BOOLEAN DEFAULT 0,
+                umbral_descuento INTEGER DEFAULT 40
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS juegos_seguimiento (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER,
+                titulo TEXT,
+                FOREIGN KEY(telegram_id) REFERENCES usuarios(telegram_id),
+                UNIQUE(telegram_id, titulo)
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS temas_clave (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER,
+                etiqueta TEXT,
+                FOREIGN KEY(telegram_id) REFERENCES usuarios(telegram_id),
+                UNIQUE(telegram_id, etiqueta)
+            )
+        ''')
+        conn.commit()
+
+def registrar_usuario(telegram_id):
+    """Garantiza que el usuario exista en la base maestra."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute('''
+            INSERT OR IGNORE INTO usuarios (telegram_id) VALUES (?)
+        ''', (telegram_id,))
+        conn.commit()
+
+def agregar_juego(telegram_id, titulo):
+    """Inserta un juego. Devuelve True si es nuevo, False si ya existía."""
+    registrar_usuario(telegram_id)
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute('''
+                INSERT INTO juegos_seguimiento (telegram_id, titulo) VALUES (?, ?)
+            ''', (telegram_id, titulo))
+            conn.commit()
+            return True
+    except sqlite3.IntegrityError:
+        return False # El juego ya estaba en la lista
+
+def agregar_temas(telegram_id, lista_etiquetas):
+    """Inserta múltiples etiquetas de perfil ignorando las duplicadas."""
+    registrar_usuario(telegram_id)
+    
+    # Trazador para ver qué llega desde app.py
+    print(f"⚙️ [DATA_MANAGER] Intentando guardar etiquetas: {lista_etiquetas}")
+    
+    if not isinstance(lista_etiquetas, list):
+        print("❌ [DATA_MANAGER] Error: La entrada no es una lista de Python.")
+        return
+        
+    with sqlite3.connect(DB_PATH) as conn:
+        for etiqueta in lista_etiquetas:
+            try:
+                # Forzamos la etiqueta a string por si Gemini devolvió otro tipo de objeto
+                conn.execute('''
+                    INSERT INTO temas_clave (telegram_id, etiqueta) VALUES (?, ?)
+                ''', (telegram_id, str(etiqueta)))
+            except sqlite3.IntegrityError:
+                pass 
+        conn.commit()
+    print("✅ [DATA_MANAGER] Etiquetas guardadas en SQLite exitosamente.")
+
+def cargar_perfil(telegram_id):
+    """Reconstruye el diccionario exacto que necesita app.py y Gemini."""
+    registrar_usuario(telegram_id)
+    perfil = {
+        "telegram_id": telegram_id,
+        "configuracion": {},
+        "preferencias_curaduria": {
+            "titulos_referencia": [],
+            "temas_clave": []
+        }
     }
-}
-
-def cargar_perfil():
-    """
-    Lee el archivo local. Si no existe o está corrupto, despliega el esquema base,
-    lo guarda en disco y lo devuelve para mantener la continuidad del sistema.
-    """
-    if not os.path.exists(RUTA_JSON):
-        print("⚠️ [DATA_MANAGER] Archivo JSON no encontrado. Generando esquema estructural base...")
-        guardar_perfil(ESQUEMA_POR_DEFECTO)
-        return ESQUEMA_POR_DEFECTO
-
-    try:
-        with open(RUTA_JSON, 'r', encoding='utf-8') as archivo:
-            datos = json.load(archivo)
+    
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        
+        # Cargar configuración
+        cursor.execute('SELECT modo_wishlist_activo, umbral_descuento FROM usuarios WHERE telegram_id = ?', (telegram_id,))
+        row = cursor.fetchone()
+        if row:
+            perfil["configuracion"]["modo_wishlist_activo"] = bool(row[0])
+            perfil["configuracion"]["umbral_descuento"] = row[1]
             
-            # Validación rápida de integridad estructural
-            if "preferencias_curaduria" not in datos:
-                datos["preferencias_curaduria"] = ESQUEMA_POR_DEFECTO["preferencias_curaduria"]
-                
-            return datos
-            
-    except json.JSONDecodeError:
-        print("❌ [DATA_MANAGER] Error crítico: El archivo JSON está corrupto. Restaurando esquema base...")
-        guardar_perfil(ESQUEMA_POR_DEFECTO)
-        return ESQUEMA_POR_DEFECTO
-
-def guardar_perfil(datos):
-    """
-    Sobrescribe el archivo local con el estado actual del diccionario,
-    asegurando la codificación correcta de caracteres especiales.
-    """
+        # Cargar juegos
+        cursor.execute('SELECT titulo FROM juegos_seguimiento WHERE telegram_id = ?', (telegram_id,))
+        perfil["preferencias_curaduria"]["titulos_referencia"] = [fila[0] for fila in cursor.fetchall()]
+        
+        # Cargar temas
+        cursor.execute('SELECT etiqueta FROM temas_clave WHERE telegram_id = ?', (telegram_id,))
+        perfil["preferencias_curaduria"]["temas_clave"] = [fila[0] for fila in cursor.fetchall()]
+        
+    return perfil
+def obtener_todos_los_usuarios():
+    """Extrae una lista con los IDs de Telegram de todos los usuarios registrados."""
     try:
-        with open(RUTA_JSON, 'w', encoding='utf-8') as archivo:
-            # indent=2 formatea el archivo para que sea legible por humanos
-            # ensure_ascii=False permite guardar tildes y caracteres nativos
-            json.dump(datos, archivo, indent=2, ensure_ascii=False)
-    except IOError as e:
-        print(f"❌ [DATA_MANAGER] Fallo de escritura en el sistema de archivos: {e}")
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT telegram_id FROM usuarios')
+            return [fila[0] for fila in cursor.fetchall()]
+    except sqlite3.Error as e:
+        print(f"❌ [DATA_MANAGER] Error al extraer usuarios: {e}")
+        return []
+# Ejecutamos la inicialización automáticamente al importar el módulo
+init_db()
